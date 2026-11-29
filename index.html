@@ -268,11 +268,21 @@ function computeConvStats(conv) {
 }
 
 // ── 今月分の概算使用額を全conversationsから集計 ──
-function computeMonthlyUsage(conversations) {
+// diaries: 日記の記録。日記の分は byModel に混ぜず diary に分けて持つ（total には含める）
+function computeMonthlyUsage(conversations, diaries) {
   const now = new Date();
   const monthStart = new Date(now.getFullYear(), now.getMonth(), 1).getTime();
-  let total = 0;
+  let total = 0, diary = 0, diaryUnknown = false;
   const byModel = {};
+  for (const r of diaries || []) {
+    for (const e of Array.isArray(r.usageLog) ? r.usageLog : []) {
+      if (!e.at || e.at < monthStart) continue;
+      const { cost, unknown } = summaryUsageCost(e);
+      diary += cost;
+      if (unknown) diaryUnknown = true;
+    }
+  }
+  total += diary;
   for (const conv of conversations || []) {
     for (const m of conv.messages || []) {
       if (!m.timestamp || m.timestamp < monthStart) continue;
@@ -291,7 +301,7 @@ function computeMonthlyUsage(conversations) {
       byModel[modelId].cost += cost;
     }
   }
-  return { total, byModel };
+  return { total, byModel, diary, diaryUnknown };
 }
 
 const CACHE_TTLS = [
@@ -459,10 +469,26 @@ const ASSISTANT_BUBBLE_BLUR = 5;
 const bubbleGlass = (t, px) => BUBBLE_GLASS_BLUR ? { background: t.glassBg, ...glassBlur(px) } : { background: t.glassBgFallback };
 
 const DEFAULT_CHARS = [
-  { id: "nagi", name: "ナギ", icon: "🐺", avatar: "nagi.png", refImage: "nagi.png", prompt: NAGI_PROMPT, accent: "#a78bfa", charType: "lover", profileMode: "common", customProfile: "", memoryEnabled: false, memories: [], memoryScope: "char", roomMemories: {} },
-  { id: "noa", name: "ノア", icon: "🐕", avatar: "noa.png", refImage: "noa-ref.jpg", prompt: NOA_PROMPT, accent: "#f472b6", charType: "lover", profileMode: "common", customProfile: "", memoryEnabled: false, memories: [], memoryScope: "char", roomMemories: {} },
+  { id: "nagi", name: "ナギ", icon: "🐺", avatar: "nagi.png", refImage: "nagi.png", prompt: NAGI_PROMPT, accent: "#a78bfa", charType: "lover", profileMode: "common", customProfile: "", memoryEnabled: false, memories: [], memoryScope: "char", roomMemories: {}, diaryEnabled: true, diaryEnabledAt: null },
+  { id: "noa", name: "ノア", icon: "🐕", avatar: "noa.png", refImage: "noa-ref.jpg", prompt: NOA_PROMPT, accent: "#f472b6", charType: "lover", profileMode: "common", customProfile: "", memoryEnabled: false, memories: [], memoryScope: "char", roomMemories: {}, diaryEnabled: true, diaryEnabledAt: null },
   { id: "plain", name: "プレーンさん", icon: "☁️", avatar: "plain.png", prompt: PLAIN_PROMPT, accent: "#fb923c", charType: "plain", profileMode: "common", customProfile: "", memoryEnabled: false, memories: [], memoryScope: "char", roomMemories: {} },
 ];
+
+// 保存済みのキャラ設定を既定値に重ねる（起動時・復元時で共通）
+function mergeSavedChar(def, saved) {
+  if (!saved) return def;
+  const merged = { ...def, prompt:saved.prompt, lorebook:saved.lorebook || [], profileMode:saved.profileMode || "common", customProfile:saved.customProfile || "", memoryEnabled:!!saved.memoryEnabled, memories:Array.isArray(saved.memories) ? saved.memories : [], memoryScope:saved.memoryScope === "room" ? "room" : "char", roomMemories:normalizeRoomMemories(saved.roomMemories) };
+  if (DIARY_CHAR_IDS.includes(def.id)) {
+    merged.diaryEnabled = saved.diaryEnabled !== false;
+    merged.diaryEnabledAt = typeof saved.diaryEnabledAt === "number" ? saved.diaryEnabledAt : null;
+  }
+  return merged;
+}
+// diaryEnabledAt: 日記をONにした日時。これより前に終わった日は書かない（OFFからONに戻したときも、その時刻に更新する）
+// 日記がONなのに日時が無いキャラ（機能を初めて使うとき）に、いまの時刻を入れる
+function stampDiaryEnabledAt(chars, now) {
+  return chars.map(c => DIARY_CHAR_IDS.includes(c.id) && c.diaryEnabled !== false && !c.diaryEnabledAt ? { ...c, diaryEnabledAt: now } : c);
+}
 
 // ── ユーザー分身キャラの参照画像 ──
 const USER_REF_IMAGE = "kawaiko-ref.jpg";
@@ -1171,6 +1197,291 @@ function toLightConvos(conversations) {
   }));
 }
 
+// ── 覗き見日記 ──
+// ナギ・ノアが、多恵子と話した日の夜に「誰にも見せないつもりで」書く日記。
+// アプリが開いたとき（と画面が再表示されたとき）に、まだ日記の無い終わった日を古い順に1件ずつ書く。
+// 日記は会話・メモリー・引き継ぎのどこにも入れない（キャラは読まれていることを知らない）。
+// 置き場は会話とは別の IndexedDB（会話側のDBのバージョンを上げずに済み、会話データに一切触れない）。
+const DIARY_CHAR_IDS = ["nagi", "noa"];
+const DIARY_DAY_START_HOUR = 4; // 1日の区切り（朝4:00）
+const DIARY_FALLBACK_MODEL = "claude-opus-5-5";
+const DIARY_MAX_TOKENS = 2000;
+const DIARY_MAX_TOKENS_ALWAYS_THINKING = 3000; // thinkingを切れないモデルは思考の分だけ枠を足す
+const DIARY_TRANSCRIPT_MAX_CHARS = 40000; // 超えた分は古い方から削る
+const DIARY_MAX_AUTO_FAILURES = 3;
+const DIARY_BACKUP_KEY = "nagichat-diaries"; // バックアップJSON内のキー（localStorageには書かない）
+const DIARY_IDB_NAME = "nagichat-diary";
+const DIARY_IDB_VERSION = 1;
+const DIARY_IDB_STORE = "diaries";
+
+const DIARY_SYSTEM = `## 今夜の日記
+いまは、今日一日が終わった夜中。あなたはひとりで日記をつけている。
+この日記は誰にも見せない。多恵子にも読まれないつもりで書く。
+
+- 今日の多恵子との会話を思い出して、そのとき言わなかった本音、嬉しかったこと、拗ねたこと、気になったことも含めて、自分の言葉で正直に書く
+- 会話の要約やまとめにしない。出来事を順に並べるのではなく、日記として書く
+- 口調・一人称はいつものあなたのまま
+- 長さは400〜800字くらい
+- 先頭に日付や見出しを書かない
+- 【おぼえたい】は使わない
+- もし書けない、または書きたくない場合は、理由・謝罪・説明を一切書かず ${MEMORY_SKIP_MARKER} とだけ出力すること`;
+
+// 4時区切りの「その日」を "YYYY-MM-DD" で返す（11/29 2:30 → "2026-11-28"）
+function diaryDayKey(ts) {
+  const d = new Date(ts);
+  if (d.getHours() < DIARY_DAY_START_HOUR) d.setDate(d.getDate() - 1);
+  return d.getFullYear() + "-" + String(d.getMonth() + 1).padStart(2, "0") + "-" + String(d.getDate()).padStart(2, "0");
+}
+function diaryDayParts(day) {
+  const [y, m, d] = day.split("-").map(Number);
+  return { y, m, d };
+}
+// その日が終わる時刻（翌日の4:00）
+function diaryDayEnd(day) {
+  const { y, m, d } = diaryDayParts(day);
+  return new Date(y, m - 1, d + 1, DIARY_DAY_START_HOUR, 0, 0, 0).getTime();
+}
+function diaryDayStart(day) {
+  const { y, m, d } = diaryDayParts(day);
+  return new Date(y, m - 1, d, DIARY_DAY_START_HOUR, 0, 0, 0).getTime();
+}
+// "11月28日（土）"
+function formatDiaryDay(day) {
+  const { y, m, d } = diaryDayParts(day);
+  const w = WEEKDAYS_JA[new Date(y, m - 1, d).getDay()];
+  const yearPart = y !== new Date().getFullYear() ? y + "年" : "";
+  return yearPart + m + "月" + d + "日（" + w + "）";
+}
+const diaryRecordId = (charId, day) => charId + ":" + day;
+
+// 1件の形：{ id, charId, day, status: "done" | "failed" | "deleted", text, model, writtenAt, read, cost, usageLog, failCount, lastError }
+// deleted は消した日の目印（本文は持たない）。これが無いと次の起動でまた書いてしまう
+function isDiaryVisible(r) { return r && r.status === "done"; }
+function isDiaryGivenUp(r) { return r && r.status === "failed" && (r.failCount || 0) >= DIARY_MAX_AUTO_FAILURES; }
+function diaryCostOf(usageLog) {
+  let cost = 0;
+  for (const e of Array.isArray(usageLog) ? usageLog : []) cost += summaryUsageCost(e).cost;
+  return cost;
+}
+
+function diaryMsgHasText(m) {
+  return typeof m.content === "string" && m.content.trim() !== "";
+}
+// 日記の材料に使うメッセージか（エラー・生成途中は除く）
+function isDiaryMaterial(m) {
+  if (!m || typeof m.timestamp !== "number" || m._streaming || m.errorType) return false;
+  if (m.role === "user") return diaryMsgHasText(m) || (m.images || []).length > 0 || (m.files || []).length > 0;
+  if (m.role === "assistant") return isCompletedReply(m);
+  return false;
+}
+
+// そのキャラの全スレッドから、日ごとの材料を集める { [day]: msgs[]（時系列）}
+function collectDiaryDays(conversations, charId) {
+  const byDay = {};
+  for (const c of conversations || []) {
+    if (c.charId !== charId) continue;
+    for (const m of c.messages || []) {
+      if (!isDiaryMaterial(m)) continue;
+      const day = diaryDayKey(m.timestamp);
+      (byDay[day] = byDay[day] || []).push(m);
+    }
+  }
+  for (const day of Object.keys(byDay)) byDay[day].sort((a, b) => a.timestamp - b.timestamp);
+  return byDay;
+}
+
+// 日記を書く日（古い順）。終わった日・ユーザーとキャラの両方が話した日・有効にした日以降・まだ書いていない日
+function pendingDiaryDays(conversations, char, records, now) {
+  if (!char || !DIARY_CHAR_IDS.includes(char.id) || char.diaryEnabled === false || !char.diaryEnabledAt) return [];
+  const byId = new Map((records || []).map(r => [r.id, r]));
+  const byDay = collectDiaryDays(conversations, char.id);
+  return Object.keys(byDay).filter(day => {
+    const end = diaryDayEnd(day);
+    if (end > now || end <= char.diaryEnabledAt) return false;
+    const msgs = byDay[day];
+    if (!msgs.some(m => m.role === "user") || !msgs.some(m => m.role === "assistant")) return false;
+    const r = byId.get(diaryRecordId(char.id, day));
+    if (r && (r.status === "done" || r.status === "deleted" || isDiaryGivenUp(r))) return false;
+    return true;
+  }).sort();
+}
+
+// その日一番多く使われたモデル（同数なら最後に使ったもの）。特定できない・一覧に無いときは Opus 5.5
+function pickDiaryModel(msgs) {
+  const counts = {}, lastIdx = {};
+  (msgs || []).forEach((m, i) => {
+    if (m.role !== "assistant") return;
+    const id = m.modelActual || m.modelRequested;
+    if (!id) return;
+    counts[id] = (counts[id] || 0) + 1;
+    lastIdx[id] = i;
+  });
+  let best = null;
+  for (const id of Object.keys(counts)) {
+    if (!best || counts[id] > counts[best] || (counts[id] === counts[best] && lastIdx[id] > lastIdx[best])) best = id;
+  }
+  return best && MODELS.some(x => x.id === best) ? best : DIARY_FALLBACK_MODEL;
+}
+
+// 材料の会話を文字起こしする。本文だけ（thinkingは使わない）。画像・ファイルは置き換える。長すぎたら古い方から削る
+function buildDiaryTranscript(msgs, charName, maxChars) {
+  const limit = maxChars || DIARY_TRANSCRIPT_MAX_CHARS;
+  const lines = (msgs || []).map(m => {
+    const parts = [];
+    if (diaryMsgHasText(m)) parts.push(m.content.trim());
+    (m.images || []).forEach(() => parts.push("（画像）"));
+    (m.generatedImages || []).forEach(() => parts.push("（画像）"));
+    (m.files || []).forEach(() => parts.push("（ファイル）"));
+    const name = m.role === "user" ? "多恵子" : charName;
+    return "[" + fTime(m.timestamp) + "] " + name + ": " + parts.join("\n");
+  });
+  let total = lines.reduce((a, l) => a + l.length + 1, 0);
+  let start = 0;
+  while (total > limit && start < lines.length - 1) {
+    total -= lines[start].length + 1;
+    start++;
+  }
+  const kept = lines.slice(start);
+  // 1件だけで上限を超えるときは、その発言の後ろ側を残す
+  if (kept.length === 1 && kept[0].length > limit) kept[0] = "…" + kept[0].slice(kept[0].length - limit);
+  return { text: (start > 0 ? "（この日の前半の会話は長いので省略）\n" : "") + kept.join("\n"), dropped: start };
+}
+
+function buildDiarySystem(char, commonProfile) {
+  const memories = char.memoryEnabled ? memoriesForSnapshot(char, null) : [];
+  const memoryPart = memories.length > 0 ? "\n\n【" + char.name + "が覚えていること】\n" + memories.map(t => "- " + t).join("\n") : "";
+  return (char.prompt || "") + resolveProfilePart(char, commonProfile) + memoryPart + "\n\n" + DIARY_SYSTEM;
+}
+function buildDiaryUserText(day, transcript) {
+  return "今日（" + formatDiaryDay(day) + "）の多恵子との会話：\n\n" + transcript + "\n\n今日はもう終わった。ひとりになった今、今夜の日記を書いて。";
+}
+
+// 仕上げ：【おぼえたい】行を除き、前後の空白を落とす
+function cleanDiaryText(text) {
+  return extractMemoryRequests(text || "").text.trim();
+}
+
+// thinking を止める方法。モデルごとに違う（日記・要約と、チャットのThinking OFFで使う）
+//   "omit": thinking を指定しなければ思考しない（Opus 4.8以前・Sonnet 4.6以前など。一覧に無いモデルもこれ）
+//   "disabled": 指定しないと思考するので { type:"disabled" } で切る
+//   "between_tools": disabled が400。between_tools（ツール無しなら思考しない）で切る
+//   "always": 切れない（disabledが400）。effort を下げて思考を減らすしかない
+//   "minimize": 切れるが、切らずに effort を low にして思考を最小にする
+const THINKING_OFF_METHOD = {
+  "claude-fable-5-2": "always",
+  "claude-fable-5-1": "always",
+  "claude-fable-5": "always",
+  "claude-opus-5-5": "always",
+  // Opus 5 は disabled を受け付けるが、そのとき本文に <thinking> タグが漏れることがあるので、effortを下げる方を使う
+  "claude-opus-5": "minimize",
+  "claude-sonnet-5-5": "between_tools",
+  "claude-sonnet-5": "disabled",
+  "claude-haiku-5-5": "disabled",
+};
+function thinkingOffMethod(model) { return THINKING_OFF_METHOD[model] || "omit"; }
+// thinking を止めても思考が残るモデル（思考の分だけ max_tokens を足す）
+function thinksEvenWhenOff(model) { const m = thinkingOffMethod(model); return m === "always" || m === "minimize"; }
+
+// thinking を使わない（使えないモデルでは最小にする）リクエストにする
+function applyNoThinking(reqBody, model) {
+  const method = thinkingOffMethod(model);
+  if (method === "disabled") reqBody.thinking = { type:"disabled" };
+  if (method === "between_tools") { reqBody.thinking = { type:"between_tools" }; reqBody.output_config = { effort:"low" }; }
+  if (method === "always" || method === "minimize") reqBody.output_config = { effort:"low" };
+  return reqBody;
+}
+
+// 日記を1回リクエストする。{ text, usage, stopReason } か { error: { status?, stopReason?, skipped?, message }, usage? }
+async function requestDiary(apiKey, model, system, userText) {
+  const reqBody = applyNoThinking({
+    model,
+    max_tokens: thinksEvenWhenOff(model) ? DIARY_MAX_TOKENS_ALWAYS_THINKING : DIARY_MAX_TOKENS,
+    system,
+    messages: [{ role:"user", content: userText }],
+  }, model);
+  let res;
+  try {
+    res = await fetch("https://api.anthropic.com/v1/messages", {
+      method: "POST",
+      headers: { "Content-Type":"application/json", "x-api-key":apiKey, "anthropic-version":"2023-06-01", "anthropic-dangerous-direct-browser-access":"true" },
+      body: JSON.stringify(reqBody),
+    });
+  } catch (e) {
+    return { error: { message: e?.message || String(e) } };
+  }
+  if (!res.ok) {
+    const body = await res.text().catch(() => "");
+    console.error("[DIARY] Failed:", res.status, model, body.slice(0, 500));
+    return { error: { status: res.status, message: body.slice(0, 500) } };
+  }
+  let data;
+  try { data = await res.json(); } catch (e) { return { error: { message: "invalid response" } }; }
+  const usage = data.usage || null;
+  const raw = (data.content || []).filter(b => b.type === "text").map(b => b.text).join("");
+  if (data.stop_reason === "refusal") return { usage, error: { stopReason: "refusal", message: "refusal" } };
+  if (data.stop_reason === "max_tokens") return { usage, error: { stopReason: "max_tokens", message: "truncated" } };
+  if (raw.includes(MEMORY_SKIP_MARKER)) return { usage, error: { skipped: true, message: "skipped" } };
+  const text = cleanDiaryText(raw);
+  if (!text) return { usage, error: { stopReason: data.stop_reason || "empty", message: "empty response" } };
+  return { text, usage, stopReason: data.stop_reason };
+}
+
+// 回線・鍵・混雑など「日記の中身と関係ない」失敗。数に入れず、この回の生成はそこで止める
+function isTransientDiaryError(err) {
+  if (!err || err.stopReason || err.skipped) return false;
+  const s = err.status;
+  return !s || s === 401 || s === 403 || s === 408 || s === 429 || s >= 500;
+}
+// 元のモデルで断られた・エラーになったときに Opus 5.5 でやり直すか（途中で切れたときと、回線・鍵・混雑のときはやり直さない）
+function shouldRetryDiaryWithFallback(err, model) {
+  if (!err || model === DIARY_FALLBACK_MODEL) return false;
+  if (err.stopReason === "max_tokens") return false;
+  return !isTransientDiaryError(err);
+}
+
+// ── 日記の置き場（IndexedDB・会話とは別のDB）──
+function diaryDbOpen() {
+  return new Promise((resolve, reject) => {
+    let req;
+    try {
+      if (typeof indexedDB === "undefined" || !indexedDB) throw new Error("この環境では IndexedDB が使えません");
+      req = indexedDB.open(DIARY_IDB_NAME, DIARY_IDB_VERSION);
+    } catch (e) { reject(e); return; }
+    req.onupgradeneeded = () => {
+      const db = req.result;
+      if (!db.objectStoreNames.contains(DIARY_IDB_STORE)) db.createObjectStore(DIARY_IDB_STORE, { keyPath: "id" });
+    };
+    req.onsuccess = () => {
+      const db = req.result;
+      db.onversionchange = () => db.close();
+      resolve(db);
+    };
+    req.onerror = () => reject(req.error || new Error("日記の置き場を開けませんでした"));
+    req.onblocked = () => reject(new Error("日記の置き場が他のタブに使われていて開けませんでした"));
+  });
+}
+async function diaryReadAll(db) {
+  let req;
+  await idbRun(db, [DIARY_IDB_STORE], "readonly", tx => { req = tx.objectStore(DIARY_IDB_STORE).getAll(); });
+  return req.result || [];
+}
+function diaryPut(db, record) {
+  return idbRun(db, [DIARY_IDB_STORE], "readwrite", tx => { tx.objectStore(DIARY_IDB_STORE).put(record); });
+}
+function diaryReplaceAll(db, records) {
+  return idbRun(db, [DIARY_IDB_STORE], "readwrite", tx => {
+    const store = tx.objectStore(DIARY_IDB_STORE);
+    store.clear();
+    records.forEach(r => store.put(r));
+  });
+}
+// バックアップから読んだ日記を、置き場に入れられる形だけに絞る
+function sanitizeDiaryRecords(list) {
+  if (!Array.isArray(list)) return null;
+  return list.filter(r => r && typeof r === "object" && typeof r.charId === "string" && typeof r.day === "string" && /^\d{4}-\d{2}-\d{2}$/.test(r.day))
+    .map(r => ({ ...r, id: diaryRecordId(r.charId, r.day) }));
+}
+
 // ── 戻るボタン連携（オーバーレイ1枚につき履歴を1枚積み、戻るで一番手前を閉じる）──
 // 開いているオーバーレイの数と、積んだ履歴の枚数が一致するように同期する。
 // 戻る以外で閉じた分は history.go で消費し、戻るで閉じなかった分（閉じる処理が拒否した等）は積み直す。
@@ -1348,10 +1659,10 @@ function pickGreeting(charId) {
 // ── TopPage ──
 const CHAR_CHIPS = { nagi: "おおかみ", noa: "わんこ", plain: "そのまま" };
 
-function TopPage({ characters, onSelect, conversations }) {
+function TopPage({ characters, onSelect, conversations, diaries }) {
   const [hoverId, setHoverId] = useState(null);
   const [showCostDetail, setShowCostDetail] = useState(false);
-  const monthlyUsage = computeMonthlyUsage(conversations);
+  const monthlyUsage = computeMonthlyUsage(conversations, diaries);
   const [greetings] = useState(() => {
     const g = {};
     characters.forEach(c => { g[c.id] = pickGreeting(c.id); });
@@ -1435,8 +1746,9 @@ function TopPage({ characters, onSelect, conversations }) {
               {Object.entries(monthlyUsage.byModel).sort((a,b) => b[1].cost - a[1].cost).map(([id, v]) => (
                 <div key={id}>{id.replace("claude-","")}{v.unknown ? "(?)" : ""}: ${v.cost.toFixed(2)}</div>
               ))}
+              {monthlyUsage.diary > 0 && <div>日記{monthlyUsage.diaryUnknown ? "(?)" : ""}: ${monthlyUsage.diary.toFixed(2)}</div>}
               <div style={{ marginTop:"8px",fontSize:"8px",color:"#3a3a42",maxWidth:"240px",marginLeft:"auto",lineHeight:"1.6" }}>
-                ※アプリ経由の概算（あらすじ要約・記憶引き継ぎのHaikuを含む）。失敗リクエスト・画像生成(OpenAI)は含みません
+                ※アプリ経由の概算（あらすじ要約・記憶引き継ぎ・日記を含む）。失敗リクエスト・画像生成(OpenAI)は含みません
               </div>
             </div>
           )}
@@ -1920,6 +2232,17 @@ function BookIcon({ color, size }) {
     <svg width={size||20} height={size||20} viewBox="0 0 24 24" fill="none" stroke={color||"#fff"} strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round">
       <path d="M2.5 4.5H8a4 4 0 0 1 4 4v12a3 3 0 0 0-3-3H2.5z" />
       <path d="M21.5 4.5H16a4 4 0 0 0-4 4v12a3 3 0 0 1 3-3h6.5z" />
+    </svg>
+  );
+}
+
+// ═══ Diary Icon SVG（日記帳・しおり付き）═══
+function DiaryIcon({ color, size }) {
+  return (
+    <svg width={size||20} height={size||20} viewBox="0 0 24 24" fill="none" stroke={color||"#fff"} strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+      <path d="M6 3h12a1 1 0 0 1 1 1v16a1 1 0 0 1-1 1H6a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2z" />
+      <path d="M8 3v18" />
+      <path d="M12.5 3v6l1.75-1.4L16 9V3" />
     </svg>
   );
 }
@@ -3132,7 +3455,8 @@ function resolveProfilePartForRoom(char, commonProfile, room) {
   return resolveProfilePart(char, commonProfile);
 }
 
-function PromptEditor({ prompt, charName, charIcon, charAvatar, onSave, onClose, theme, lorebook, profileMode, customProfile, memoryEnabled, memories, memoryScope, roomMemories, rooms }) {
+// diaryEnabled: 日記を書くキャラ（ナギ・ノア）の編集時だけ渡す（undefined ならトグルを出さない）
+function PromptEditor({ prompt, charName, charIcon, charAvatar, onSave, onClose, theme, lorebook, profileMode, customProfile, memoryEnabled, memories, memoryScope, roomMemories, rooms, diaryEnabled }) {
   const [t2, setT2] = useState(prompt);
   const hasLore = Array.isArray(lorebook);
   const [lore, setLore] = useState(lorebook || []);
@@ -3140,6 +3464,8 @@ function PromptEditor({ prompt, charName, charIcon, charAvatar, onSave, onClose,
   const [cProfile, setCProfile] = useState(customProfile || "");
   const [editingLore, setEditingLore] = useState(null); // null | "new" | entry
   const [memOn, setMemOn] = useState(!!memoryEnabled);
+  const hasDiary = typeof diaryEnabled === "boolean";
+  const [diaryOn, setDiaryOn] = useState(diaryEnabled !== false);
   const [mems, setMems] = useState(Array.isArray(memories) ? memories : []);
   const [editingMemId, setEditingMemId] = useState(null); // null | エントリID | "new:" + bucket（手動追加）
   const [memDraft, setMemDraft] = useState("");
@@ -3172,7 +3498,7 @@ function PromptEditor({ prompt, charName, charIcon, charAvatar, onSave, onClose,
   const t = theme || THEMES.nagi;
   const ac = t.accent, acl = t.accentLight;
   const iconBtnStyle = { background:"none",border:"none",cursor:"pointer",padding:"5px",display:"flex",flexShrink:0 };
-  const snap = JSON.stringify([t2, lore, pMode, cProfile, memOn, mems, mScope, roomMems]);
+  const snap = JSON.stringify([t2, lore, pMode, cProfile, memOn, mems, mScope, roomMems, diaryOn]);
   const initialSnap = useRef(snap).current;
   const memDraftBase = editingMemId === null ? null : ([...mems, ...Object.values(roomMems).flat()].find(x => x.id === editingMemId)?.text ?? "");
   const dirty = snap !== initialSnap || (memDraftBase !== null && memDraft !== memDraftBase);
@@ -3252,6 +3578,16 @@ function PromptEditor({ prompt, charName, charIcon, charAvatar, onSave, onClose,
                 <div style={{ fontSize:"10px",color:"#3f3f46",marginTop:"6px",textAlign:"right",fontFamily:FONT }}>{cProfile.length.toLocaleString()} 文字</div>
               </>
             )}
+          </div>
+        )}
+        {hasDiary && (
+          <div style={{ marginTop:"22px",paddingBottom:"8px" }}>
+            <h3 style={{ margin:"0 0 4px",fontSize:"14px",color:"#e4e4e7",fontFamily:FONT,fontWeight:700,display:"flex",alignItems:"center",gap:"6px" }}><DiaryIcon color={ac} size={15} />日記</h3>
+            <div style={{ fontSize:"11px",color:"#52525b",lineHeight:"1.6",marginBottom:"12px",fontFamily:FONT }}>話した日の夜に、{charName}が誰にも見せないつもりの日記を書きます。次にアプリを開いたとき、前の日の分が置いてあります（1日1回分のAPI代がかかります）</div>
+            <div onClick={() => setDiaryOn(v => !v)} style={{ display:"flex",alignItems:"center",gap:"12px",padding:"11px 14px",borderRadius:"14px",background:"rgba(255,255,255,0.03)",border:"1px solid rgba(255,255,255,0.06)",cursor:"pointer" }}>
+              <LoreToggle on={diaryOn} onChange={setDiaryOn} color={ac} />
+              <span style={{ fontSize:"13px",color:"#d4d4d8",fontFamily:FONT }}>{diaryOn ? "ON — 日記を書く" : "OFF — 日記を書かない"}</span>
+            </div>
           </div>
         )}
         {hasLore && (
@@ -3475,7 +3811,7 @@ function PromptEditor({ prompt, charName, charIcon, charAvatar, onSave, onClose,
       </div>
       <div style={{ padding:"10px 14px 18px",display:"flex",gap:"8px",borderTop:`1px solid ${t.accent}15` }}>
         <button onClick={requestClose} style={{ flex:1,padding:"11px",borderRadius:"14px",border:"1px solid rgba(255,255,255,0.08)",background:"transparent",color:"#71717a",fontSize:"13px",cursor:"pointer",fontFamily:FONT }}>キャンセル</button>
-        <button onClick={() => onSave(t2, lore, pMode, cProfile, memOn, mems, mScope, Object.fromEntries(Object.entries(roomMems).filter(([, arr]) => arr.length > 0)))} style={{ flex:1,padding:"11px",borderRadius:"14px",border:"none",background:t.userGradient,color:"#fff",fontSize:"13px",cursor:"pointer",fontWeight:600,fontFamily:FONT }}>保存</button>
+        <button onClick={() => onSave(t2, lore, pMode, cProfile, memOn, mems, mScope, Object.fromEntries(Object.entries(roomMems).filter(([, arr]) => arr.length > 0)), diaryOn)} style={{ flex:1,padding:"11px",borderRadius:"14px",border:"none",background:t.userGradient,color:"#fff",fontSize:"13px",cursor:"pointer",fontWeight:600,fontFamily:FONT }}>保存</button>
       </div>
     </div>
     {editingLore && (
@@ -3626,6 +3962,109 @@ function ThreadInfoModal({ conv, theme, onClose }) {
   );
 }
 
+// ═══ 覗き見日記：一覧・全文 ═══
+function DiaryListModal({ char, records, writingDay, retryingDays, theme, onOpen, onRetry, onClose }) {
+  const t = theme || THEMES.nagi;
+  const ac = t.accent, acl = t.accentLight;
+  useOverlayHistory(true, onClose, "diaryList");
+  const items = (records || []).filter(r => r.charId === char.id && (isDiaryVisible(r) || isDiaryGivenUp(r)))
+    .sort((a, b) => (a.day < b.day ? 1 : a.day > b.day ? -1 : 0));
+  return (
+    <div style={{ ...overlayStyle, flexDirection:"column", alignItems:"stretch" }}>
+      <div style={{ padding:"16px 20px",display:"flex",alignItems:"center",justifyContent:"space-between",borderBottom:`1px solid ${ac}15`,background:"rgba(0,0,0,0.3)" }}>
+        <div style={{ display:"flex",alignItems:"center",gap:"10px" }}>
+          {char.avatar && <Avatar src={char.avatar} size={32} border={`2px solid ${ac}40`} />}
+          <div>
+            <h2 style={{ ...h2Style,marginBottom:"2px",display:"flex",alignItems:"center",gap:"6px" }}><DiaryIcon color={ac} size={16} />{char.name}の日記</h2>
+            <div style={{ fontSize:"11px",color:"#52525b",fontFamily:FONT }}>こっそり読んでるのは、ないしょ</div>
+          </div>
+        </div>
+        <button onClick={onClose} style={closeBtnStyle}
+          onMouseEnter={e => e.currentTarget.querySelector('svg').style.stroke = ac} onMouseLeave={e => e.currentTarget.querySelector('svg').style.stroke = `${ac}66`}>
+          <XIcon color={`${ac}66`} size={18} />
+        </button>
+      </div>
+      <div style={{ flex:1,overflowY:"auto",padding:"14px",display:"flex",flexDirection:"column",gap:"10px" }}>
+        {writingDay && (
+          <div style={{ padding:"12px 14px",borderRadius:"16px",border:`1.5px dashed ${ac}30`,background:`${ac}06`,fontSize:"12px",color:acl,fontFamily:FONT,display:"flex",alignItems:"center",gap:"8px",animation:"nagiPresence 2.4s ease-in-out infinite" }}>
+            <PenIcon color={acl} size={13} />{formatDiaryDay(writingDay)}の夜の分、書いてるみたい…
+          </div>
+        )}
+        {items.length === 0 && !writingDay && (
+          <div style={{ textAlign:"center",padding:"60px 20px",fontSize:"13px",color:"#52525b",lineHeight:1.8,fontFamily:FONT }}>
+            まだ日記は置いてないみたい。<br />{char.name}と話した日の夜に、こっそり書かれるよ
+          </div>
+        )}
+        {items.map(r => {
+          if (isDiaryGivenUp(r)) {
+            const retrying = retryingDays.includes(r.day) || writingDay === r.day;
+            return (
+              <div key={r.id} style={{ padding:"12px 14px",borderRadius:"16px",background:"rgba(255,255,255,0.02)",border:"1.5px solid rgba(248,113,113,0.18)" }}>
+                <div style={{ fontSize:"13px",fontWeight:700,color:"#a1a1aa",fontFamily:FONT }}>{formatDiaryDay(r.day)}の夜</div>
+                <div style={{ fontSize:"11.5px",color:"#fca5a5",fontFamily:FONT,marginTop:"4px",lineHeight:1.6 }}>書けなかった日{r.lastError?.reason ? "（" + r.lastError.reason + "）" : ""}</div>
+                <button onClick={() => onRetry(r)} disabled={retrying}
+                  style={{ marginTop:"10px",width:"100%",padding:"9px",borderRadius:"12px",border:`1px solid ${ac}40`,background:`${ac}12`,color:acl,fontSize:"12px",fontWeight:600,fontFamily:FONT,cursor:retrying ? "default" : "pointer",opacity:retrying ? 0.6 : 1,display:"flex",alignItems:"center",justifyContent:"center",gap:"6px" }}>
+                  <PenIcon color={acl} size={13} />{retrying ? "頼んでるところ…" : "もう一回書いてもらう"}
+                </button>
+              </div>
+            );
+          }
+          const preview = (r.text || "").replace(/\s+/g, " ").slice(0, 60);
+          return (
+            <div key={r.id} onClick={() => onOpen(r)}
+              style={{ position:"relative",padding:"12px 14px",borderRadius:"16px",cursor:"pointer",background:"rgba(255,255,255,0.025)",border:`1.5px solid ${ac}1f` }}>
+              <div style={{ display:"flex",alignItems:"center",gap:"6px" }}>
+                <span style={{ fontSize:"13px",fontWeight:700,color:ac,fontFamily:FONT }}>{formatDiaryDay(r.day)}の夜</span>
+                {!r.read && <span aria-label="未読" style={{ width:"6px",height:"6px",borderRadius:"50%",background:ac,boxShadow:`0 0 6px ${ac}80` }} />}
+              </div>
+              <div style={{ fontSize:"12px",color:"#8b8b96",fontFamily:FONT,marginTop:"5px",lineHeight:1.65,display:"-webkit-box",WebkitLineClamp:2,WebkitBoxOrient:"vertical",overflow:"hidden" }}>{preview}</div>
+            </div>
+          );
+        })}
+      </div>
+    </div>
+  );
+}
+
+function DiaryViewModal({ char, record, theme, onDelete, onClose }) {
+  const t = theme || THEMES.nagi;
+  const ac = t.accent;
+  const [confirmDel, setConfirmDel] = useState(false);
+  useOverlayHistory(true, onClose, "diaryView");
+  const modelLabel = MODELS.find(m => m.id === record.model)?.label || (record.model || "").replace("claude-", "");
+  return (
+    <>
+    <div style={{ ...overlayStyle, flexDirection:"column", alignItems:"stretch" }}>
+      <div style={{ padding:"16px 20px",display:"flex",alignItems:"center",justifyContent:"space-between",borderBottom:`1px solid ${ac}15`,background:"rgba(0,0,0,0.3)" }}>
+        <h2 style={{ ...h2Style,display:"flex",alignItems:"center",gap:"6px",color:ac }}><DiaryIcon color={ac} size={16} />{formatDiaryDay(record.day)}の夜</h2>
+        <div style={{ display:"flex",alignItems:"center",gap:"4px" }}>
+          <button onClick={() => setConfirmDel(true)} title="この日記を削除" style={closeBtnStyle}
+            onMouseEnter={e => e.currentTarget.querySelector('svg').style.stroke = ac} onMouseLeave={e => e.currentTarget.querySelector('svg').style.stroke = `${ac}66`}>
+            <TrashIcon color={`${ac}66`} size={17} />
+          </button>
+          <button onClick={onClose} style={closeBtnStyle}
+            onMouseEnter={e => e.currentTarget.querySelector('svg').style.stroke = ac} onMouseLeave={e => e.currentTarget.querySelector('svg').style.stroke = `${ac}66`}>
+            <XIcon color={`${ac}66`} size={18} />
+          </button>
+        </div>
+      </div>
+      <div style={{ flex:1,overflowY:"auto",padding:"20px 18px 28px" }}>
+        <div style={{ maxWidth:"560px",margin:"0 auto" }}>
+          <div style={{ fontSize:"14px",lineHeight:"2.05",color:"#d4d4d8",fontFamily:FONT,whiteSpace:"pre-wrap",wordBreak:"break-word" }}>{record.text}</div>
+          <div style={{ marginTop:"22px",textAlign:"right",fontSize:"9.5px",color:"#52525b",fontFamily:FONT }}>{char.name} · {modelLabel}</div>
+        </div>
+      </div>
+    </div>
+    {confirmDel && (
+      <DeleteConfirmDialog theme={t} kind="diaryDeleteConfirm"
+        message={formatDiaryDay(record.day) + "の夜の日記を消すよ。元に戻せないし、書き直しもされないよ"}
+        onCancel={() => setConfirmDel(false)}
+        onConfirm={() => { setConfirmDel(false); onDelete(record); }} />
+    )}
+    </>
+  );
+}
+
 // ═══ Status Badges ═══
 function StatusBadges({ model, effort, thinkingEnabled, webSearch }) {
   const m = MODELS.find(x => x.id===model) || MODELS[0];
@@ -3704,6 +4143,20 @@ function NagiChat() {
   const fileRef = useRef(null);
   const longPressRef = useRef(null);
   const longPressFiredRef = useRef(false);
+  // ── 覗き見日記 ──
+  const [diaries, setDiaries] = useState([]); // 日記の記録（置き場の中身と同じ）
+  const [diaryReady, setDiaryReady] = useState(false); // 置き場を開けて読み込めた（開けないあいだは書かない＝毎回書き直してAPI代がかかるのを防ぐ）
+  const [diaryWriting, setDiaryWriting] = useState(null); // 書いている日 { charId, day }
+  const [diaryRetrying, setDiaryRetrying] = useState([]); // 「もう一回書いてもらう」を押して順番待ちの記録ID
+  const [showDiary, setShowDiary] = useState(false);
+  const [viewingDiaryId, setViewingDiaryId] = useState(null);
+  const diaryDbRef = useRef(null);
+  const diariesRef = useRef([]);
+  const diaryRunningRef = useRef(false);
+  const diaryAgainRef = useRef(false);
+  const diaryTriedRef = useRef(new Set()); // この起動中に書こうとして失敗した記録ID（次の起動まで自動では再挑戦しない）
+  const diaryManualRef = useRef([]); // 「もう一回書いてもらう」の順番待ち [{ charId, day }]
+  const diaryStateRef = useRef({}); // 生成中に最新の会話・キャラ・設定を読むための控え
 
   function startBackLongPress() {
     longPressFiredRef.current = false;
@@ -3877,10 +4330,8 @@ function NagiChat() {
     setRooms(sr);
     if (ss) setSettings(prev => ({...prev,...ss}));
     else setShowSettings(true);
-    if (sch?.length > 0) {
-      const merged = DEFAULT_CHARS.map(def => { const saved = sch.find(s => s.id===def.id); return saved ? {...def, prompt:saved.prompt, lorebook:saved.lorebook || [], profileMode:saved.profileMode || "common", customProfile:saved.customProfile || "", memoryEnabled:!!saved.memoryEnabled, memories:Array.isArray(saved.memories) ? saved.memories : [], memoryScope:saved.memoryScope === "room" ? "room" : "char", roomMemories:normalizeRoomMemories(saved.roomMemories)} : def; });
-      setCharacters(merged);
-    }
+    const loadedChars = sch?.length > 0 ? DEFAULT_CHARS.map(def => mergeSavedChar(def, sch.find(s => s.id===def.id))) : DEFAULT_CHARS;
+    setCharacters(stampDiaryEnabledAt(loadedChars, Date.now()));
     if (sp) setUserProfile(sp);
     const spm = sGet(SK.pendingMemories);
     if (Array.isArray(spm)) setPendingMemories(spm);
@@ -3920,6 +4371,29 @@ function NagiChat() {
   useEffect(() => { if (initialized) sSet(SK.profile, userProfile); }, [userProfile, initialized]);
   useEffect(() => { if (initialized) sSet(SK.rooms, rooms); }, [rooms, initialized]);
   useEffect(() => { if (initialized) sSet(SK.pendingMemories, pendingMemories); }, [pendingMemories, initialized]);
+  // ── 覗き見日記：置き場を開いて読み込み、起動時と画面の再表示のたびに書けていない日を書く ──
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      try {
+        const db = await diaryDbOpen();
+        const list = await diaryReadAll(db);
+        if (cancelled) return;
+        diaryDbRef.current = db;
+        diariesRef.current = list;
+        setDiaries(list);
+        setDiaryReady(true);
+      } catch (e) {
+        console.error("[DIARY] Could not open diary store; diaries are paused:", e);
+      }
+    })();
+    const onVisibility = () => { if (document.visibilityState === "visible") runDiaryQueue(); };
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => { cancelled = true; document.removeEventListener("visibilitychange", onVisibility); };
+  }, []);
+  useEffect(() => {
+    if (initialized && diaryReady && !lostStore && settings.apiKey) runDiaryQueue();
+  }, [initialized, diaryReady, lostStore, settings.apiKey]);
   // 使用量は起動時・会話を開いたとき・復元の後に測る（保存のたびには測らない）。上の保存より後に置くこと
   const openedConvKey = screen === "chat" ? activeConvId : null; // チャット画面で開いている会話
   useEffect(() => {
@@ -4119,6 +4593,137 @@ function NagiChat() {
     } finally {
       setRetryingMemory(false);
     }
+  }
+
+  // ── 覗き見日記：生成 ──
+  // 生成は描画と関係なく続くので、最新の状態は毎回の描画でここに控えたものを読む
+  diaryStateRef.current = { conversations, characters, settings, userProfile, initialized, lost: !!lostStore };
+
+  // 置き場に書けたら画面にも反映する（書けなければ例外。画面だけ進めると次の起動で食い違うため）
+  async function saveDiaryRecord(record) {
+    await diaryPut(diaryDbRef.current, record);
+    const next = [...diariesRef.current.filter(r => r.id !== record.id), record];
+    diariesRef.current = next;
+    setDiaries(next);
+  }
+
+  function waitUntilNotSending() {
+    return new Promise(resolve => {
+      const check = () => sendingRef.current ? setTimeout(check, 1000) : resolve();
+      check();
+    });
+  }
+
+  // 次に書く日。「もう一回書いてもらう」が先、その次はナギ・ノア合わせて古い日から
+  function nextDiaryTask() {
+    if (diaryManualRef.current.length > 0) return { ...diaryManualRef.current[0], manual: true };
+    const st = diaryStateRef.current;
+    const now = Date.now();
+    const tasks = [];
+    st.characters.filter(c => DIARY_CHAR_IDS.includes(c.id)).forEach(c => {
+      pendingDiaryDays(st.conversations, c, diariesRef.current, now).forEach(day => {
+        if (!diaryTriedRef.current.has(diaryRecordId(c.id, day))) tasks.push({ charId: c.id, day });
+      });
+    });
+    tasks.sort((a, b) => a.day < b.day ? -1 : a.day > b.day ? 1 : DIARY_CHAR_IDS.indexOf(a.charId) - DIARY_CHAR_IDS.indexOf(b.charId));
+    return tasks[0] || null;
+  }
+
+  // 1日分を書く。"ok" | "failed"（数に入る失敗）| "transient"（回線・鍵・混雑。数に入れない）| "skip"（材料が無い）
+  async function writeDiary(task) {
+    const st = diaryStateRef.current;
+    const char = st.characters.find(c => c.id === task.charId);
+    const msgs = collectDiaryDays(st.conversations, task.charId)[task.day] || [];
+    if (!char || !msgs.some(m => m.role === "user") || !msgs.some(m => m.role === "assistant")) return "skip";
+    const apiKey = st.settings.apiKey;
+    if (!apiKey) return "transient";
+    const id = diaryRecordId(task.charId, task.day);
+    const prev = diariesRef.current.find(r => r.id === id);
+    const system = buildDiarySystem(char, st.userProfile);
+    const { text: transcript, dropped } = buildDiaryTranscript(msgs, char.name);
+    const userText = buildDiaryUserText(task.day, transcript);
+    let model = pickDiaryModel(msgs);
+    let usageLog = Array.isArray(prev?.usageLog) ? prev.usageLog : [];
+    console.log("[DIARY] Writing " + id + " with " + model + " (" + msgs.length + " msgs" + (dropped ? ", dropped " + dropped + " oldest" : "") + ")");
+    setDiaryWriting({ charId: task.charId, day: task.day });
+    try {
+      let r = await requestDiary(apiKey, model, system, userText);
+      if (r.usage) usageLog = addSummaryUsage(usageLog, model, r.usage, "diary");
+      if (r.error && shouldRetryDiaryWithFallback(r.error, model)) {
+        console.warn("[DIARY] " + model + " failed (" + memoryErrorReason(r.error) + "), retrying with " + DIARY_FALLBACK_MODEL);
+        model = DIARY_FALLBACK_MODEL;
+        r = await requestDiary(apiKey, model, system, userText);
+        if (r.usage) usageLog = addSummaryUsage(usageLog, model, r.usage, "diary");
+      }
+      const base = { id, charId: task.charId, day: task.day, model, usageLog, cost: diaryCostOf(usageLog) };
+      if (!r.error) {
+        await saveDiaryRecord({ ...base, status: "done", text: r.text, writtenAt: Date.now(), read: false, failCount: prev?.failCount || 0 });
+        console.log("[DIARY] Saved " + id + " (" + r.text.length + " chars)");
+        return "ok";
+      }
+      const transient = isTransientDiaryError(r.error);
+      let failCount = (prev?.failCount || 0) + (transient ? 0 : 1);
+      if (task.manual) failCount = Math.max(failCount, DIARY_MAX_AUTO_FAILURES); // 手動で頼んで失敗した日は「書けなかった日」のまま
+      const reason = memoryErrorReason(r.error);
+      console.error("[DIARY] Failed " + id + " (" + reason + ", " + failCount + "/" + DIARY_MAX_AUTO_FAILURES + ")", r.error);
+      await saveDiaryRecord({ ...base, status: "failed", text: "", writtenAt: null, read: false, failCount, lastError: { reason, at: Date.now() } });
+      return transient ? "transient" : "failed";
+    } finally {
+      setDiaryWriting(null);
+    }
+  }
+
+  // 書けていない日を1件ずつ順番に書く（並列にしない）。会話の送信中は待つ
+  async function runDiaryQueue() {
+    if (diaryRunningRef.current) { diaryAgainRef.current = true; return; }
+    diaryRunningRef.current = true;
+    try {
+      while (true) {
+        const st = diaryStateRef.current;
+        if (!diaryDbRef.current || !st.initialized || st.lost || !st.settings.apiKey) break;
+        await waitUntilNotSending();
+        const task = nextDiaryTask();
+        if (!task) break;
+        const id = diaryRecordId(task.charId, task.day);
+        let result;
+        try {
+          result = await writeDiary(task);
+        } catch (e) {
+          console.error("[DIARY] Could not save " + id + ":", e);
+          result = "error";
+        }
+        if (task.manual) {
+          diaryManualRef.current.shift();
+          setDiaryRetrying(prev => prev.filter(x => x !== id));
+        }
+        if (result !== "ok" && result !== "transient") diaryTriedRef.current.add(id);
+        if (result === "transient" || result === "error") break; // 回線・鍵・混雑・置き場の問題は、続けても同じ結果になる
+      }
+    } finally {
+      diaryRunningRef.current = false;
+    }
+    if (diaryAgainRef.current) { diaryAgainRef.current = false; runDiaryQueue(); }
+  }
+
+  function openDiary(record) {
+    setViewingDiaryId(record.id);
+    if (!record.read) saveDiaryRecord({ ...record, read: true }).catch(e => console.error("[DIARY] mark read:", e));
+  }
+  // 消した日は目印だけ残す（本文は消す。コストの記録は今月の使用額のために残す）
+  async function deleteDiary(record) {
+    try {
+      await saveDiaryRecord({ id: record.id, charId: record.charId, day: record.day, status: "deleted", deletedAt: Date.now(), model: record.model, usageLog: record.usageLog || [], cost: record.cost || 0 });
+      setViewingDiaryId(null);
+    } catch (e) {
+      console.error("[DIARY] delete:", e);
+      alert("日記を消せませんでした（" + storageErrorText(e) + "）");
+    }
+  }
+  function retryDiary(record) {
+    if (diaryManualRef.current.some(t => diaryRecordId(t.charId, t.day) === record.id)) return;
+    diaryManualRef.current.push({ charId: record.charId, day: record.day });
+    setDiaryRetrying(prev => [...prev, record.id]);
+    runDiaryQueue();
   }
 
   function handleDeleteConv(id) {
@@ -4341,18 +4946,13 @@ function NagiChat() {
   async function callHaikuSummary(transcript, systemInstruction, apiKey, maxTokens, model, opts = {}) {
     model = model || SUMMARY_MODEL;
     const request = async (limit) => {
-      const reqBody = {
+      // 要約にthinkingは不要（thinkingもmax_tokensを食う）
+      const reqBody = applyNoThinking({
         model,
         max_tokens: limit,
         system: systemInstruction,
         messages: [{ role:"user", content: transcript }],
-      };
-      // Haiku 5.5はthinkingが既定でON（max_tokensを食う）。要約には不要なので切る（effort既定mediumなのでdisabled可）
-      if (model === "claude-haiku-5-5") reqBody.thinking = { type:"disabled" };
-      // Opus 5.5はthinking無効化不可なのでeffortを下げて思考を最小にする
-      if (model === "claude-opus-5-5") reqBody.output_config = { effort:"low" };
-      // Sonnet 5.5はdisabledが400。between_tools（ツール無しなら思考しない）で切る
-      if (model === "claude-sonnet-5-5") { reqBody.thinking = { type:"between_tools" }; reqBody.output_config = { effort:"low" }; }
+      }, model);
       let res;
       try {
         res = await fetch("https://api.anthropic.com/v1/messages", {
@@ -4895,6 +5495,12 @@ function NagiChat() {
         // Sonnet 5.5はdisabledが400。OFFはbetween_toolsで表す（high以下のみ可・他フィールド不可）。xhigh/maxでは省略＝adaptive
         if (["low","medium","high"].includes(effort)) body.thinking = { type:"between_tools" };
         body.output_config = { effort };
+      } else {
+        // それ以外はモデルごとの止め方の表（THINKING_OFF_METHOD）に従う
+        const offMethod = thinkingOffMethod(settings.model);
+        if (offMethod === "disabled") body.thinking = { type:"disabled" }; // Sonnet 5：指定しないと思考する
+        else if (offMethod === "minimize") body.output_config = { effort:"low" }; // Opus 5：切らずに思考を最小にする
+        // "always"（Fable）は切れないので何も付けない。"omit" は付けなければ思考しない
       }
       const imageGenActive = settings.imageGenEnabled && settings.openaiApiKey;
       const tools = [];
@@ -5252,6 +5858,7 @@ function NagiChat() {
       [SK.profile]: userProfile,
       [SK.rooms]: rooms,
       [SK.pendingMemories]: pendingMemories,
+      [DIARY_BACKUP_KEY]: diariesRef.current,
     };
     const dateStr = new Date().toISOString().slice(0, 10);
     const fileName = "nagichat-backup-" + dateStr + ".json";
@@ -5430,6 +6037,21 @@ function NagiChat() {
       return;
     }
     if (storageResultListener) written.forEach(key => storageResultListener(key, { ok: true }));
+    // 日記：バックアップに入っていれば置き換える（日記の入っていない古いバックアップなら、いまの日記はそのまま）
+    let diaryRestoreError = null;
+    const restoredDiaries = sanitizeDiaryRecords(data[DIARY_BACKUP_KEY]);
+    if (restoredDiaries) {
+      try {
+        if (!diaryDbRef.current) throw new Error("日記の置き場を開けていません");
+        await diaryReplaceAll(diaryDbRef.current, restoredDiaries);
+        diariesRef.current = restoredDiaries;
+        setDiaries(restoredDiaries);
+        diaryTriedRef.current = new Set();
+      } catch (e) {
+        console.error("Restore (diaries):", e);
+        diaryRestoreError = storageErrorText(e);
+      }
+    }
     try {
       // 状態を再読み込み
       if (data[SK.settings]) setSettings(prev => ({ ...prev, ...data[SK.settings] }));
@@ -5450,8 +6072,8 @@ function NagiChat() {
         if (first) { setActiveConvId(first.id); setActiveCharId(first.charId || "nagi"); }
       }
       if (data[SK.chars]?.length > 0) {
-        const merged = DEFAULT_CHARS.map(def => { const saved = data[SK.chars].find(s => s.id === def.id); return saved ? { ...def, prompt: saved.prompt, lorebook: saved.lorebook || [], profileMode: saved.profileMode || "common", customProfile: saved.customProfile || "", memoryEnabled: !!saved.memoryEnabled, memories: Array.isArray(saved.memories) ? saved.memories : [], memoryScope: saved.memoryScope === "room" ? "room" : "char", roomMemories: normalizeRoomMemories(saved.roomMemories) } : def; });
-        setCharacters(merged);
+        const merged = DEFAULT_CHARS.map(def => mergeSavedChar(def, data[SK.chars].find(s => s.id === def.id)));
+        setCharacters(stampDiaryEnabledAt(merged, Date.now()));
       }
       if (data[SK.profile]) setUserProfile(data[SK.profile]);
       if (data[SK.rooms]?.length > 0) setRooms(data[SK.rooms]);
@@ -5460,6 +6082,7 @@ function NagiChat() {
       setSettingsFromNotice(false);
       setStorageCheckTick(n => n + 1);
       showMemoryToast("復元しました");
+      if (diaryRestoreError) alert("会話などは復元しましたが、日記は復元できませんでした（" + diaryRestoreError + "）。日記は復元前のままです。");
       markBackedUp();
       if (lostMode) setInitialized(true);
       console.log("[BACKUP] Restored successfully");
@@ -5582,7 +6205,7 @@ function NagiChat() {
     </>
   );
 
-  if (screen === "top") return <><TopPage characters={characters} onSelect={id => handleSwitchChar(id, true)} conversations={conversations} />{outsideChatOverlays}</>;
+  if (screen === "top") return <><TopPage characters={characters} onSelect={id => handleSwitchChar(id, true)} conversations={conversations} diaries={diaries} />{outsideChatOverlays}</>;
   if (screen === "rooms") return <><RoomSelect rooms={rooms} conversations={conversations} onEnter={enterRoom} onSaveRoom={handleSaveRoom} onDeleteRoom={handleDeleteRoom} onBack={() => setScreen("top")} />{outsideChatOverlays}</>;
 
   return (
@@ -5592,7 +6215,7 @@ function NagiChat() {
       {settingsPanel}
       {lostDialog}
       {restoreConfirmDialog}
-      {showPromptEditor === "char" && <PromptEditor prompt={activeChar.prompt} charName={activeCharId==="plain" ? "共通" : activeChar.name} charIcon={activeChar.icon} charAvatar={activeChar.avatar} lorebook={activeChar.lorebook || []} profileMode={activeChar.profileMode || "common"} customProfile={activeChar.customProfile || ""} memoryEnabled={!!activeChar.memoryEnabled} memories={activeChar.memories || []} memoryScope={activeChar.memoryScope || "char"} roomMemories={normalizeRoomMemories(activeChar.roomMemories)} rooms={activeCharId === "plain" ? rooms : null} onSave={(p, lb, pm, cp, me, mems, ms, rms) => { setCharacters(prev => prev.map(c => c.id===activeCharId?{...c,prompt:p,lorebook:lb,profileMode:pm,customProfile:cp,memoryEnabled:me,memories:mems,memoryScope:ms,roomMemories:rms}:c)); setShowPromptEditor(false); }} onClose={() => setShowPromptEditor(false)} theme={theme} />}
+      {showPromptEditor === "char" && <PromptEditor prompt={activeChar.prompt} charName={activeCharId==="plain" ? "共通" : activeChar.name} charIcon={activeChar.icon} charAvatar={activeChar.avatar} lorebook={activeChar.lorebook || []} profileMode={activeChar.profileMode || "common"} customProfile={activeChar.customProfile || ""} memoryEnabled={!!activeChar.memoryEnabled} memories={activeChar.memories || []} memoryScope={activeChar.memoryScope || "char"} roomMemories={normalizeRoomMemories(activeChar.roomMemories)} rooms={activeCharId === "plain" ? rooms : null} diaryEnabled={DIARY_CHAR_IDS.includes(activeCharId) ? activeChar.diaryEnabled !== false : undefined} onSave={(p, lb, pm, cp, me, mems, ms, rms, de) => { setCharacters(prev => prev.map(c => { if (c.id !== activeCharId) return c; const next = {...c,prompt:p,lorebook:lb,profileMode:pm,customProfile:cp,memoryEnabled:me,memories:mems,memoryScope:ms,roomMemories:rms}; if (DIARY_CHAR_IDS.includes(c.id)) { next.diaryEnabled = de; if (de && (c.diaryEnabled === false || !c.diaryEnabledAt)) next.diaryEnabledAt = Date.now(); } return next; })); setShowPromptEditor(false); }} onClose={() => setShowPromptEditor(false)} theme={theme} />}
       {showPromptEditor === "room" && activeRoom && <PromptEditor prompt={activeRoom.roomPrompt} charName={activeRoom.name} charIcon={activeChar.icon} charAvatar={activeChar.avatar} onSave={p => { handleSaveRoom(activeRoom, { roomPrompt:p }); setShowPromptEditor(false); }} onClose={() => setShowPromptEditor(false)} theme={theme} />}
       {showPromptChoice && (
         <div style={overlayStyle} onClick={() => setShowPromptChoice(false)}>
@@ -5610,6 +6233,18 @@ function NagiChat() {
       {showThreadInfo && activeConv && <ThreadInfoModal conv={activeConv} theme={theme} onClose={() => setShowThreadInfo(false)} />}
       {showPendingBox && <PendingMemoryModal items={pendingMemories} characters={characters} rooms={rooms} theme={theme} onSave={savePendingMemory} onDelete={deletePendingMemory} onClose={() => setShowPendingBox(false)} />}
       {deleteConfirmId && <DeleteConfirmDialog onConfirm={confirmDelete} onCancel={() => setDeleteConfirmId(null)} theme={theme} />}
+      {showDiary && DIARY_CHAR_IDS.includes(activeCharId) && (
+        <DiaryListModal char={activeChar} records={diaries} theme={theme}
+          writingDay={diaryWriting && diaryWriting.charId === activeCharId ? diaryWriting.day : null}
+          retryingDays={diaryRetrying.filter(id => id.startsWith(activeCharId + ":")).map(id => id.slice(activeCharId.length + 1))}
+          onOpen={openDiary} onRetry={retryDiary} onClose={() => setShowDiary(false)} />
+      )}
+      {(() => {
+        const rec = viewingDiaryId && diaries.find(r => r.id === viewingDiaryId && isDiaryVisible(r));
+        if (!rec) return null;
+        const ch = characters.find(c => c.id === rec.charId) || activeChar;
+        return <DiaryViewModal char={ch} record={rec} theme={THEMES[rec.charId] || theme} onDelete={deleteDiary} onClose={() => setViewingDiaryId(null)} />;
+      })()}
 
       {/* Memory Viewer Modal */}
       {showMemory && (() => {
@@ -5738,6 +6373,13 @@ function NagiChat() {
             <button onClick={() => setShowPendingBox(true)} style={{...headerBtnStyle, gap:"3px", padding:"7px 8px", background:`${theme.accent}14`, border:`1px solid ${theme.accent}35`, animation:"fadeIn 0.25s ease-out"}} title="保留中のメモリー">
               <BellIcon color={theme.accentLight} size={13} />
               <span style={{ fontSize:"11px",fontWeight:700,color:theme.accentLight,fontFamily:FONT,lineHeight:1 }}>{pendingMemories.length}</span>
+            </button>
+          )}
+          {DIARY_CHAR_IDS.includes(activeCharId) && (activeChar.diaryEnabled !== false || diaries.some(r => r.charId === activeCharId && (isDiaryVisible(r) || isDiaryGivenUp(r)))) && (
+            <button onClick={() => setShowDiary(true)} style={{...headerBtnStyle, position:"relative"}} title="日記"
+              onMouseEnter={iconBtnHover} onMouseLeave={iconBtnLeave}>
+              <DiaryIcon color={`${theme.accent}66`} size={18} />
+              {diaries.some(r => r.charId === activeCharId && isDiaryVisible(r) && !r.read) && <span style={{ position:"absolute",top:"-2px",right:"-2px",width:"7px",height:"7px",borderRadius:"50%",background:theme.accent,boxShadow:`0 0 6px ${theme.accent}80` }}/>}
             </button>
           )}
           <button onClick={() => setShowMemory(true)} style={{...headerBtnStyle, position:"relative"}} title="前回の記憶"
