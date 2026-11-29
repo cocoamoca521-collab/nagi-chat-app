@@ -1361,31 +1361,33 @@ function cleanDiaryText(text) {
   return extractMemoryRequests(text || "").text.trim();
 }
 
-// 裏方のリクエスト（要約・日記）で thinking を止める方法。モデルごとに違う
+// thinking を止める方法。モデルごとに違う（日記・要約と、チャットのThinking OFFで使う）
 //   "omit": thinking を指定しなければ思考しない（Opus 4.8以前・Sonnet 4.6以前など。一覧に無いモデルもこれ）
-//   "disabled": 指定しないと思考するので { type:"disabled" } で切る（effort high以下で受け付ける）
+//   "disabled": 指定しないと思考するので { type:"disabled" } で切る
 //   "between_tools": disabled が400。between_tools（ツール無しなら思考しない）で切る
-//   "always": 切れない（disabledが400）。effort を low にして思考を最小にする
+//   "always": 切れない（disabledが400）。effort を下げて思考を減らすしかない
+//   "minimize": 切れるが、切らずに effort を low にして思考を最小にする
 const THINKING_OFF_METHOD = {
   "claude-fable-5-2": "always",
   "claude-fable-5-1": "always",
   "claude-fable-5": "always",
   "claude-opus-5-5": "always",
   // Opus 5 は disabled を受け付けるが、そのとき本文に <thinking> タグが漏れることがあるので、effortを下げる方を使う
-  "claude-opus-5": "always",
+  "claude-opus-5": "minimize",
   "claude-sonnet-5-5": "between_tools",
   "claude-sonnet-5": "disabled",
   "claude-haiku-5-5": "disabled",
 };
 function thinkingOffMethod(model) { return THINKING_OFF_METHOD[model] || "omit"; }
-function cannotDisableThinking(model) { return thinkingOffMethod(model) === "always"; }
+// thinking を止めても思考が残るモデル（思考の分だけ max_tokens を足す）
+function thinksEvenWhenOff(model) { const m = thinkingOffMethod(model); return m === "always" || m === "minimize"; }
 
 // thinking を使わない（使えないモデルでは最小にする）リクエストにする
 function applyNoThinking(reqBody, model) {
   const method = thinkingOffMethod(model);
   if (method === "disabled") reqBody.thinking = { type:"disabled" };
   if (method === "between_tools") { reqBody.thinking = { type:"between_tools" }; reqBody.output_config = { effort:"low" }; }
-  if (method === "always") reqBody.output_config = { effort:"low" };
+  if (method === "always" || method === "minimize") reqBody.output_config = { effort:"low" };
   return reqBody;
 }
 
@@ -1393,7 +1395,7 @@ function applyNoThinking(reqBody, model) {
 async function requestDiary(apiKey, model, system, userText) {
   const reqBody = applyNoThinking({
     model,
-    max_tokens: cannotDisableThinking(model) ? DIARY_MAX_TOKENS_ALWAYS_THINKING : DIARY_MAX_TOKENS,
+    max_tokens: thinksEvenWhenOff(model) ? DIARY_MAX_TOKENS_ALWAYS_THINKING : DIARY_MAX_TOKENS,
     system,
     messages: [{ role:"user", content: userText }],
   }, model);
@@ -5493,6 +5495,12 @@ function NagiChat() {
         // Sonnet 5.5はdisabledが400。OFFはbetween_toolsで表す（high以下のみ可・他フィールド不可）。xhigh/maxでは省略＝adaptive
         if (["low","medium","high"].includes(effort)) body.thinking = { type:"between_tools" };
         body.output_config = { effort };
+      } else {
+        // それ以外はモデルごとの止め方の表（THINKING_OFF_METHOD）に従う
+        const offMethod = thinkingOffMethod(settings.model);
+        if (offMethod === "disabled") body.thinking = { type:"disabled" }; // Sonnet 5：指定しないと思考する
+        else if (offMethod === "minimize") body.output_config = { effort:"low" }; // Opus 5：切らずに思考を最小にする
+        // "always"（Fable）は切れないので何も付けない。"omit" は付けなければ思考しない
       }
       const imageGenActive = settings.imageGenEnabled && settings.openaiApiKey;
       const tools = [];
