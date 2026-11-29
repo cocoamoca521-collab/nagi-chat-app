@@ -484,7 +484,8 @@ function mergeSavedChar(def, saved) {
   }
   return merged;
 }
-// 日記がONなのに有効にした日時が無いキャラ（機能を初めて使うとき）に、いまの時刻を入れる
+// diaryEnabledAt: 日記をONにした日時。これより前に終わった日は書かない（OFFからONに戻したときも、その時刻に更新する）
+// 日記がONなのに日時が無いキャラ（機能を初めて使うとき）に、いまの時刻を入れる
 function stampDiaryEnabledAt(chars, now) {
   return chars.map(c => DIARY_CHAR_IDS.includes(c.id) && c.diaryEnabled !== false && !c.diaryEnabledAt ? { ...c, diaryEnabledAt: now } : c);
 }
@@ -1205,7 +1206,7 @@ const DIARY_CHAR_IDS = ["nagi", "noa"];
 const DIARY_DAY_START_HOUR = 4; // 1日の区切り（朝4:00）
 const DIARY_FALLBACK_MODEL = "claude-opus-5-5";
 const DIARY_MAX_TOKENS = 2000;
-const DIARY_MAX_TOKENS_ALWAYS_THINKING = 3000; // thinkingを切れないモデル（Opus 5.5）は思考の分だけ枠を足す
+const DIARY_MAX_TOKENS_ALWAYS_THINKING = 3000; // thinkingを切れないモデルは思考の分だけ枠を足す
 const DIARY_TRANSCRIPT_MAX_CHARS = 40000; // 超えた分は古い方から削る
 const DIARY_MAX_AUTO_FAILURES = 3;
 const DIARY_BACKUP_KEY = "nagichat-diaries"; // バックアップJSON内のキー（localStorageには書かない）
@@ -1360,14 +1361,31 @@ function cleanDiaryText(text) {
   return extractMemoryRequests(text || "").text.trim();
 }
 
-// thinking を使わないリクエストにする（モデルごとに書き方が違う。無指定で thinking OFF になるモデルは何もしない）
+// 裏方のリクエスト（要約・日記）で thinking を止める方法。モデルごとに違う
+//   "omit": thinking を指定しなければ思考しない（Opus 4.8以前・Sonnet 4.6以前など。一覧に無いモデルもこれ）
+//   "disabled": 指定しないと思考するので { type:"disabled" } で切る（effort high以下で受け付ける）
+//   "between_tools": disabled が400。between_tools（ツール無しなら思考しない）で切る
+//   "always": 切れない（disabledが400）。effort を low にして思考を最小にする
+const THINKING_OFF_METHOD = {
+  "claude-fable-5-2": "always",
+  "claude-fable-5-1": "always",
+  "claude-fable-5": "always",
+  "claude-opus-5-5": "always",
+  // Opus 5 は disabled を受け付けるが、そのとき本文に <thinking> タグが漏れることがあるので、effortを下げる方を使う
+  "claude-opus-5": "always",
+  "claude-sonnet-5-5": "between_tools",
+  "claude-sonnet-5": "disabled",
+  "claude-haiku-5-5": "disabled",
+};
+function thinkingOffMethod(model) { return THINKING_OFF_METHOD[model] || "omit"; }
+function cannotDisableThinking(model) { return thinkingOffMethod(model) === "always"; }
+
+// thinking を使わない（使えないモデルでは最小にする）リクエストにする
 function applyNoThinking(reqBody, model) {
-  // Haiku 5.5はthinkingが既定でON。effort既定mediumなのでdisabledにできる
-  if (model === "claude-haiku-5-5") reqBody.thinking = { type:"disabled" };
-  // Opus 5.5はthinking無効化不可なのでeffortを下げて思考を最小にする
-  if (model === "claude-opus-5-5") reqBody.output_config = { effort:"low" };
-  // Sonnet 5.5はdisabledが400。between_tools（ツール無しなら思考しない）で切る
-  if (model === "claude-sonnet-5-5") { reqBody.thinking = { type:"between_tools" }; reqBody.output_config = { effort:"low" }; }
+  const method = thinkingOffMethod(model);
+  if (method === "disabled") reqBody.thinking = { type:"disabled" };
+  if (method === "between_tools") { reqBody.thinking = { type:"between_tools" }; reqBody.output_config = { effort:"low" }; }
+  if (method === "always") reqBody.output_config = { effort:"low" };
   return reqBody;
 }
 
@@ -1375,7 +1393,7 @@ function applyNoThinking(reqBody, model) {
 async function requestDiary(apiKey, model, system, userText) {
   const reqBody = applyNoThinking({
     model,
-    max_tokens: model === "claude-opus-5-5" ? DIARY_MAX_TOKENS_ALWAYS_THINKING : DIARY_MAX_TOKENS,
+    max_tokens: cannotDisableThinking(model) ? DIARY_MAX_TOKENS_ALWAYS_THINKING : DIARY_MAX_TOKENS,
     system,
     messages: [{ role:"user", content: userText }],
   }, model);
@@ -6189,7 +6207,7 @@ function NagiChat() {
       {settingsPanel}
       {lostDialog}
       {restoreConfirmDialog}
-      {showPromptEditor === "char" && <PromptEditor prompt={activeChar.prompt} charName={activeCharId==="plain" ? "共通" : activeChar.name} charIcon={activeChar.icon} charAvatar={activeChar.avatar} lorebook={activeChar.lorebook || []} profileMode={activeChar.profileMode || "common"} customProfile={activeChar.customProfile || ""} memoryEnabled={!!activeChar.memoryEnabled} memories={activeChar.memories || []} memoryScope={activeChar.memoryScope || "char"} roomMemories={normalizeRoomMemories(activeChar.roomMemories)} rooms={activeCharId === "plain" ? rooms : null} diaryEnabled={DIARY_CHAR_IDS.includes(activeCharId) ? activeChar.diaryEnabled !== false : undefined} onSave={(p, lb, pm, cp, me, mems, ms, rms, de) => { setCharacters(prev => prev.map(c => { if (c.id !== activeCharId) return c; const next = {...c,prompt:p,lorebook:lb,profileMode:pm,customProfile:cp,memoryEnabled:me,memories:mems,memoryScope:ms,roomMemories:rms}; if (DIARY_CHAR_IDS.includes(c.id)) { next.diaryEnabled = de; if (de && !c.diaryEnabledAt) next.diaryEnabledAt = Date.now(); } return next; })); setShowPromptEditor(false); }} onClose={() => setShowPromptEditor(false)} theme={theme} />}
+      {showPromptEditor === "char" && <PromptEditor prompt={activeChar.prompt} charName={activeCharId==="plain" ? "共通" : activeChar.name} charIcon={activeChar.icon} charAvatar={activeChar.avatar} lorebook={activeChar.lorebook || []} profileMode={activeChar.profileMode || "common"} customProfile={activeChar.customProfile || ""} memoryEnabled={!!activeChar.memoryEnabled} memories={activeChar.memories || []} memoryScope={activeChar.memoryScope || "char"} roomMemories={normalizeRoomMemories(activeChar.roomMemories)} rooms={activeCharId === "plain" ? rooms : null} diaryEnabled={DIARY_CHAR_IDS.includes(activeCharId) ? activeChar.diaryEnabled !== false : undefined} onSave={(p, lb, pm, cp, me, mems, ms, rms, de) => { setCharacters(prev => prev.map(c => { if (c.id !== activeCharId) return c; const next = {...c,prompt:p,lorebook:lb,profileMode:pm,customProfile:cp,memoryEnabled:me,memories:mems,memoryScope:ms,roomMemories:rms}; if (DIARY_CHAR_IDS.includes(c.id)) { next.diaryEnabled = de; if (de && (c.diaryEnabled === false || !c.diaryEnabledAt)) next.diaryEnabledAt = Date.now(); } return next; })); setShowPromptEditor(false); }} onClose={() => setShowPromptEditor(false)} theme={theme} />}
       {showPromptEditor === "room" && activeRoom && <PromptEditor prompt={activeRoom.roomPrompt} charName={activeRoom.name} charIcon={activeChar.icon} charAvatar={activeChar.avatar} onSave={p => { handleSaveRoom(activeRoom, { roomPrompt:p }); setShowPromptEditor(false); }} onClose={() => setShowPromptEditor(false)} theme={theme} />}
       {showPromptChoice && (
         <div style={overlayStyle} onClick={() => setShowPromptChoice(false)}>
