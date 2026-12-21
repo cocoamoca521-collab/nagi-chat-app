@@ -156,6 +156,7 @@ const MODELS = [
   { id: "claude-fable-5-2", label: "Fable 5.2", tag: "本命", color: "#7dd3fc" },
   { id: "claude-fable-5-1", label: "Fable 5.1", tag: "反射", color: "#38bdf8" },
   { id: "claude-fable-5", label: "Fable 5", tag: "帰還", color: "#60a5fa" },
+  { id: "claude-opus-5-6", label: "Opus 5.6", tag: "号砲", color: "#FF8A3D" },
   { id: "claude-opus-5-5", label: "Opus 5.5", tag: "直球", color: "#e879f9" },
   { id: "claude-opus-5", label: "Opus 5", tag: "未明", color: "#818cf8" },
   { id: "claude-opus-4-8", label: "Opus 4.8", tag: "不動", color: "#f43f5e" },
@@ -165,12 +166,15 @@ const MODELS = [
   { id: "claude-sonnet-5-5", label: "Sonnet 5.5", tag: "快諾", color: "#a3e635" },
   { id: "claude-sonnet-5", label: "Sonnet 5", tag: "即興", color: "#22d3ee" },
   { id: "claude-sonnet-4-6", label: "Sonnet 4.6", tag: "俊足", color: "#4ade80" },
-  { id: "claude-sonnet-4-5-20250929", label: "Sonnet 4.5", tag: "原点", color: "#2dd4bf" },
   { id: "claude-haiku-5-5", label: "Haiku 5.5", tag: "軽快", color: "#fcd34d" },
 ];
 
+// 提供終了したモデル → 代わりに使うモデル（古いスレや部屋に残っている指定を読み替える）
+const RETIRED_MODELS = { "claude-sonnet-4-5-20250929": "claude-sonnet-4-6" };
+function resolveModelId(id) { return RETIRED_MODELS[id] || id; }
+
 // effort "xhigh" を受け付けるモデル（それ以外では max に読み替える）
-const XHIGH_MODELS = ["claude-opus-4-7","claude-opus-4-8","claude-fable-5","claude-fable-5-1","claude-fable-5-2","claude-opus-5","claude-opus-5-5","claude-sonnet-5-5","claude-haiku-5-5"];
+const XHIGH_MODELS = ["claude-opus-4-7","claude-opus-4-8","claude-fable-5","claude-fable-5-1","claude-fable-5-2","claude-opus-5","claude-opus-5-5","claude-opus-5-6","claude-sonnet-5-5","claude-haiku-5-5"];
 
 const EFFORTS = [
   { v: "low", label: "ECO", icon: LeafIcon, desc: "省エネ", color: "#4ade80" },
@@ -188,6 +192,7 @@ const PRICING = {
   "claude-fable-5-2":            { in: 8,  out: 40, cacheRead: 0.20 }, // 2026-11-09公式
   "claude-fable-5-1":            { in: 10, out: 50, cacheRead: 0.25 },
   "claude-fable-5":              { in: 10, out: 50 },
+  "claude-opus-5-6":             { in: 4,  out: 20, cacheRead: 0.20 },
   "claude-opus-5-5":             { in: 4,  out: 20, cacheRead: 0.20 },
   "claude-opus-5":               { in: 5,  out: 25 },
   "claude-opus-4-8":             { in: 5,  out: 25 },
@@ -198,7 +203,7 @@ const PRICING = {
   "claude-haiku-5-5":            { in: 0.10, out: 0.50, cacheRead: 0.01 }, // 10万トークン超は上段料金だが、本アプリは下段で計上
   "claude-sonnet-5":             { in: 2,  out: 10 },
   "claude-sonnet-4-6":           { in: 3,  out: 15 },
-  "claude-sonnet-4-5-20250929":  { in: 3,  out: 15 },
+  "claude-sonnet-4-5-20250929":  { in: 3,  out: 15 }, // 提供終了。過去メッセージの計算用に残す
   "claude-haiku-4-5-20251001":   { in: 1,  out: 5 }, // モデル選択からは外したが、過去メッセージの計算用に残す
 };
 const PRICING_FALLBACK_ID = "claude-sonnet-4-6";
@@ -1371,6 +1376,7 @@ const THINKING_OFF_METHOD = {
   "claude-fable-5-2": "always",
   "claude-fable-5-1": "always",
   "claude-fable-5": "always",
+  "claude-opus-5-6": "always",
   "claude-opus-5-5": "always",
   // Opus 5 は disabled を受け付けるが、そのとき本文に <thinking> タグが漏れることがあるので、effortを下げる方を使う
   "claude-opus-5": "minimize",
@@ -1378,6 +1384,8 @@ const THINKING_OFF_METHOD = {
   "claude-sonnet-5": "disabled",
   "claude-haiku-5-5": "disabled",
 };
+// thinkingの履歴改変チェックに落ちたとき、エラーにせず該当ブロックを外すよう指定するモデル
+const THINKING_BINDING_MODEL = "claude-opus-5-6";
 function thinkingOffMethod(model) { return THINKING_OFF_METHOD[model] || "omit"; }
 // thinking を止めても思考が残るモデル（思考の分だけ max_tokens を足す）
 function thinksEvenWhenOff(model) { const m = thinkingOffMethod(model); return m === "always" || m === "minimize"; }
@@ -1764,7 +1772,7 @@ function TopPage({ characters, onSelect, conversations, diaries }) {
 // ═══ Room Edit Modal（プレーンさんの部屋の作成・編集）═══
 function RoomEditModal({ room, onSave, onClose }) {
   const [name, setName] = useState(room?.name || "");
-  const [model, setModel] = useState(room?.model || "claude-opus-4-6");
+  const [model, setModel] = useState(resolveModelId(room?.model) || "claude-opus-4-6");
   const [roomPrompt, setRoomPrompt] = useState(room?.roomPrompt || "");
   const [useCharPrompt, setUseCharPrompt] = useState(room?.useCharPrompt !== false); // 未定義＝ON（従来どおり）
   const [useProfile, setUseProfile] = useState(room?.useProfile !== false); // 未定義＝ON（従来どおり）
@@ -1861,7 +1869,7 @@ function RoomSelect({ rooms, conversations, onEnter, onSaveRoom, onDeleteRoom, o
         </div>
         <div style={{ display:"flex",flexDirection:"column",gap:"12px" }}>
           {rooms.map(r => {
-            const model = MODELS.find(m => m.id === r.model);
+            const model = MODELS.find(m => m.id === resolveModelId(r.model));
             const isHover = hoverId === r.id;
             const canDelete = rooms.length > 1;
             return (
@@ -4431,6 +4439,7 @@ function NagiChat() {
       const m = msgs[i];
       if (m.role === "assistant" && m.modelRequested) { restored = m.modelRequested; break; }
     }
+    restored = resolveModelId(restored);
     setSettings(prev => prev.model === restored ? prev : { ...prev, model: restored });
   }, [activeConvId, initialized, rooms]);
 
@@ -5105,8 +5114,9 @@ function NagiChat() {
   function cacheControl(ttl) {
     return ttl === "1h" ? { type:"ephemeral", ttl:"1h" } : { type:"ephemeral" };
   }
-  function anthropicBetaHeader(ttl) {
-    return "interleaved-thinking-2025-05-14" + (ttl === "1h" ? ",extended-cache-ttl-2025-04-11" : "");
+  function anthropicBetaHeader(ttl, model) {
+    return "interleaved-thinking-2025-05-14" + (ttl === "1h" ? ",extended-cache-ttl-2025-04-11" : "")
+      + (model === THINKING_BINDING_MODEL ? ",thinking-binding-controls-2026-08-01" : "");
   }
 
   // ── 直近メッセージの最後のcontentブロックにephemeralキャッシュを付与 ──
@@ -5426,7 +5436,7 @@ function NagiChat() {
 
       const isHighEffort = ["xhigh","max"].includes(settings.effort);
       const isTopOpus = XHIGH_MODELS.includes(settings.model);
-      const isLegacyThinking = ["claude-opus-4-5-20251101","claude-sonnet-4-5-20250929"].includes(settings.model);
+      const isLegacyThinking = settings.model === "claude-opus-4-5-20251101";
       const maxTok = (isTopOpus && settings.thinkingEnabled && isHighEffort) ? 64000
                    : (isLegacyThinking && settings.thinkingEnabled) ? 32000
                    : 16000;
@@ -5476,7 +5486,7 @@ function NagiChat() {
       }
       const body = { model:settings.model, max_tokens:maxTok, system:systemBlocks, messages:apiMsgs, stream:true };
       if (settings.thinkingEnabled) {
-        const manualOnly = ["claude-opus-4-5-20251101","claude-sonnet-4-5-20250929"].includes(settings.model);
+        const manualOnly = settings.model === "claude-opus-4-5-20251101";
         const supportsManual = ["claude-opus-4-6","claude-sonnet-4-6"].includes(settings.model);
         if (manualOnly || (effort === "high" && supportsManual)) {
           body.thinking = { type:"enabled", budget_tokens:15000 };
@@ -5484,8 +5494,8 @@ function NagiChat() {
           body.thinking = { type:"adaptive", display:"summarized" };
           body.output_config = { effort };
         }
-      } else if (settings.model === "claude-opus-5-5") {
-        // Opus 5.5はthinking無効化不可（disabledは400）。OFF時もeffortだけは効かせる（未指定だとAPI既定のmedium）
+      } else if (["claude-opus-5-5","claude-opus-5-6"].includes(settings.model)) {
+        // Opus 5.5 / 5.6はthinking無効化不可（disabledは400）。OFF時もeffortだけは効かせる（未指定だとAPI既定のmedium）
         body.output_config = { effort };
       } else if (settings.model === "claude-haiku-5-5") {
         // Haiku 5.5はthinking省略＝adaptive(ON)。OFFはdisabledで表すが、受け付けるのはeffort high以下のみ（xhigh/maxでは省略＝adaptive）
@@ -5502,16 +5512,21 @@ function NagiChat() {
         else if (offMethod === "minimize") body.output_config = { effort:"low" }; // Opus 5：切らずに思考を最小にする
         // "always"（Fable）は切れないので何も付けない。"omit" は付けなければ思考しない
       }
+      if (settings.model === THINKING_BINDING_MODEL) {
+        // ツールのON/OFFやロアブックで過去の送信内容が変わると、送り返したthinkingが履歴改変チェックで400になる。
+        // エラーにせず、該当するthinkingだけAPI側で外してもらう（thinking省略時もadaptiveなので、明示しても動作は同じ）
+        body.thinking = { ...(body.thinking || { type:"adaptive" }), block_binding:{ prefix_mismatch_behavior:"drop_block" } };
+      }
       const imageGenActive = settings.imageGenEnabled && settings.openaiApiKey;
       const tools = [];
       if (settings.webSearch) tools.push({ type:"web_search_20250305", name:"web_search", max_uses: 3 });
       if (imageGenActive) tools.push(GENERATE_IMAGE_TOOL);
       if (tools.length > 0) body.tools = tools;
 
-      console.log("[CACHE DEBUG] body cache_control=", JSON.stringify(countCacheControlBlocks(body)), "ttl=" + cacheTtl, "beta=" + anthropicBetaHeader(cacheTtl));
+      console.log("[CACHE DEBUG] body cache_control=", JSON.stringify(countCacheControlBlocks(body)), "ttl=" + cacheTtl, "beta=" + anthropicBetaHeader(cacheTtl, settings.model));
       const res = await fetch("https://api.anthropic.com/v1/messages", {
         method:"POST",
-        headers:{ "Content-Type":"application/json", "x-api-key":settings.apiKey, "anthropic-version":"2023-06-01", "anthropic-dangerous-direct-browser-access":"true", "anthropic-beta":anthropicBetaHeader(cacheTtl) },
+        headers:{ "Content-Type":"application/json", "x-api-key":settings.apiKey, "anthropic-version":"2023-06-01", "anthropic-dangerous-direct-browser-access":"true", "anthropic-beta":anthropicBetaHeader(cacheTtl, settings.model) },
         body:JSON.stringify(body),
         signal,
       });
@@ -5575,7 +5590,7 @@ function NagiChat() {
           console.log("[CACHE DEBUG] contBody cache_control count=" + ccHits.length, ccHits);
           const res2 = await fetch("https://api.anthropic.com/v1/messages", {
             method:"POST",
-            headers:{ "Content-Type":"application/json", "x-api-key":settings.apiKey, "anthropic-version":"2023-06-01", "anthropic-dangerous-direct-browser-access":"true", "anthropic-beta":anthropicBetaHeader(cacheTtl) },
+            headers:{ "Content-Type":"application/json", "x-api-key":settings.apiKey, "anthropic-version":"2023-06-01", "anthropic-dangerous-direct-browser-access":"true", "anthropic-beta":anthropicBetaHeader(cacheTtl, settings.model) },
             body:JSON.stringify(contBody),
             signal,
           });
