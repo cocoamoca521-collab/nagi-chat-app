@@ -471,6 +471,7 @@ const glassBlur = (px) => ({ backdropFilter: `blur(${px}px)`, WebkitBackdropFilt
 const BUBBLE_GLASS_BLUR = true;
 // AI吹き出しのblur量。背景パターン（星・ハート・雲）のシルエットが吹き出し越しにうっすら残る強さ
 const ASSISTANT_BUBBLE_BLUR = 5;
+const SCROLL_BTN_HIDE_MS = 2000; // スクロールが止まってから「一番下へ」ボタンを隠すまでの時間
 const bubbleGlass = (t, px) => BUBBLE_GLASS_BLUR ? { background: t.glassBg, ...glassBlur(px) } : { background: t.glassBgFallback };
 
 const DEFAULT_CHARS = [
@@ -4112,6 +4113,8 @@ function NagiChat() {
   const [retryingMemory, setRetryingMemory] = useState(false);
   const [inheritingMemoryIds, setInheritingMemoryIds] = useState([]); // 引き継ぎ記憶を生成中のスレID
   const [showScrollBtn, setShowScrollBtn] = useState(false);
+  const [scrollBtnIdle, setScrollBtnIdle] = useState(false); // スクロールが止まって一定時間たった（ボタンを隠す）
+  const scrollBtnTimerRef = useRef(null);
   const [attachHover, setAttachHover] = useState(false);
   const [paletteHover, setPaletteHover] = useState(false);
   const [pendingMemories, setPendingMemories] = useState([]); // 保留中のメモリー申請（全キャラ共通の箱）
@@ -4447,8 +4450,14 @@ function NagiChat() {
     const el = chatAreaRef.current;
     if (!el) return;
     const distFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
-    setShowScrollBtn(distFromBottom > 150);
+    const away = distFromBottom > 150;
+    setShowScrollBtn(away);
+    // スクロールのたびにボタンを出し直し、隠すまでのカウントを最初からにする
+    setScrollBtnIdle(false);
+    clearTimeout(scrollBtnTimerRef.current);
+    if (away) scrollBtnTimerRef.current = setTimeout(() => setScrollBtnIdle(true), SCROLL_BTN_HIDE_MS);
   }
+  useEffect(() => () => clearTimeout(scrollBtnTimerRef.current), []);
 
   function scrollToBottom() {
     endRef.current?.scrollIntoView({ behavior:"smooth" });
@@ -6466,7 +6475,11 @@ function NagiChat() {
           background:theme.userGradient, color:"#fff",
           boxShadow:`0 4px 16px ${theme.userShadow}`,
           cursor:"pointer", display:"flex", alignItems:"center", justifyContent:"center",
-          animation:"fadeIn 0.2s ease-out", transition:"all 0.2s",
+          animation:"fadeIn 0.2s ease-out",
+          // 消えるときだけふわっと。出るときはすぐ。消えている間はタップも通さない
+          opacity: scrollBtnIdle ? 0 : 1,
+          pointerEvents: scrollBtnIdle ? "none" : "auto",
+          transition: scrollBtnIdle ? "opacity 0.3s" : "none",
           fontSize:"18px",
         }}>↓</button>
       )}
